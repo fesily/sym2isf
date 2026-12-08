@@ -723,6 +723,36 @@ fn is_named_scope(tag: DwTag) -> bool {
     )
 }
 
+/// The kind a named type definition must have to complete a declaration.
+///
+/// A struct forward declaration may be completed by a struct or class
+/// definition, never by a union, enum or typedef that happens to share its
+/// name: `typedef struct Foo Foo;` puts both names in the same scope, and
+/// linking the declaration to the typedef would make the typedef its own
+/// target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DefinitionKind {
+    Record,
+    Union,
+    Enum,
+    Typedef,
+}
+
+/// Scope, source name and kind that identify a type definition.
+type DefinitionKey = (Option<DieKey>, String, DefinitionKind);
+
+fn definition_kind(tag: DwTag) -> Option<DefinitionKind> {
+    match tag {
+        constants::DW_TAG_structure_type | constants::DW_TAG_class_type => {
+            Some(DefinitionKind::Record)
+        }
+        constants::DW_TAG_union_type => Some(DefinitionKind::Union),
+        constants::DW_TAG_enumeration_type => Some(DefinitionKind::Enum),
+        constants::DW_TAG_typedef => Some(DefinitionKind::Typedef),
+        _ => None,
+    }
+}
+
 fn is_type_tag(tag: DwTag) -> bool {
     matches!(
         tag,
@@ -908,7 +938,7 @@ struct Frontend<'a> {
     index: BTreeMap<DieKey, DieData<'a>>,
     graph: TypeGraph,
     cache: BTreeMap<DieKey, TypeId>,
-    definitions: BTreeMap<(Option<DieKey>, String), Vec<DieKey>>,
+    definitions: BTreeMap<DefinitionKey, Vec<DieKey>>,
     specified_by: BTreeMap<DieKey, Vec<DieKey>>,
     signatures: BTreeMap<u64, DieKey>,
     /// Compilation-unit name of every unit, used as the name domain of its types.
@@ -1000,28 +1030,21 @@ impl<'a> Frontend<'a> {
         Ok(())
     }
 
-    /// Index complete type definitions by scope and qualified name, for forward
-    /// declarations that carry no explicit `DW_AT_specification` link.
+    /// Index complete type definitions by scope, qualified name and kind, for
+    /// forward declarations that carry no explicit `DW_AT_specification` link.
     fn prepare_definitions(&mut self) {
-        let mut groups: Vec<((Option<DieKey>, String), DieKey)> = Vec::new();
+        let mut groups: Vec<(DefinitionKey, DieKey)> = Vec::new();
         for (key, die) in &self.index {
-            if !matches!(
-                die.tag,
-                constants::DW_TAG_structure_type
-                    | constants::DW_TAG_class_type
-                    | constants::DW_TAG_union_type
-                    | constants::DW_TAG_enumeration_type
-                    | constants::DW_TAG_typedef
-            ) {
+            let Some(kind) = definition_kind(die.tag) else {
                 continue;
-            }
+            };
             if die.flag(constants::DW_AT_declaration) {
                 continue;
             }
             let Some(name) = self.raw_name(*key, die) else {
                 continue;
             };
-            groups.push(((die.scope, name), *key));
+            groups.push(((die.scope, name, kind), *key));
         }
         for (group, key) in groups {
             self.definitions.entry(group).or_default().push(key);
@@ -1691,14 +1714,24 @@ impl<'a> Frontend<'a> {
 
     /// Link a declaration to its definition, or explain why that is not possible.
     fn definition_for(&mut self, declaration: DieKey) -> Link {
+        let Some(die) = self.index.get(&declaration).cloned() else {
+            return Link::Missing;
+        };
+        // The declaration's own tag says which definitions can complete it.
+        // Sharing a name is not enough: `typedef struct Foo Foo;` defines both
+        // names in the same scope.
+        let Some(kind) = definition_kind(die.tag) else {
+            return Link::Missing;
+        };
         if let Some(candidates) = self.specified_by.get(&declaration) {
             let definitions: Vec<DieKey> = candidates
                 .iter()
                 .copied()
                 .filter(|key| {
-                    self.index
-                        .get(key)
-                        .is_some_and(|die| !die.flag(constants::DW_AT_declaration))
+                    self.index.get(key).is_some_and(|candidate| {
+                        !candidate.flag(constants::DW_AT_declaration)
+                            && definition_kind(candidate.tag) == Some(kind)
+                    })
                 })
                 .collect();
             match definitions.len() {
@@ -1716,13 +1749,10 @@ impl<'a> Frontend<'a> {
                 }
             }
         }
-        let Some(die) = self.index.get(&declaration).cloned() else {
-            return Link::Missing;
-        };
         let Some(name) = self.raw_name(declaration, &die) else {
             return Link::Missing;
         };
-        match self.definitions.get(&(die.scope, name)) {
+        match self.definitions.get(&(die.scope, name, kind)) {
             None => Link::Missing,
             Some(candidates) => match candidates.len() {
                 0 => Link::Missing,

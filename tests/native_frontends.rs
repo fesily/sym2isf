@@ -1827,6 +1827,53 @@ fn dynamic_arrays_are_rejected_with_their_record() {
 // The compilation unit is the name domain
 // ---------------------------------------------------------------------------
 
+/// `typedef struct Node Node;` puts a typedef and a struct declaration under
+/// the same name and scope. A declaration may only be completed by a
+/// definition of its own kind, so the typedef targets an incomplete struct
+/// instead of becoming its own alias.
+#[cfg(unix)]
+#[test]
+fn forward_declaration_does_not_resolve_to_a_same_named_typedef() {
+    let Some(cc) = tool("cc") else { return };
+    let directory = tempdir("typedef-forward");
+    let source = directory.join("forward.c");
+    std::fs::write(
+        &source,
+        "typedef struct Node Node;\n\
+         struct Holder { Node *node; };\n\
+         struct Holder holder;\n",
+    )
+    .unwrap();
+    let object = directory.join("forward.o");
+    compile(
+        Command::new(&cc)
+            .args(["-g", "-gdwarf-4", "-c"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&object),
+    );
+    let output = directory.join("forward.json");
+    let result = convert(&object, &output, &["--types-only"]);
+    assert_eq!(result.status, Some(0), "{}", result.describe());
+
+    let document = load_document(&output);
+    let field = &document["user_types"]["Holder"]["fields"]["node"]["type"];
+    assert_eq!(field["subtype"]["kind"], "typedef");
+    // The graph gives the unsuffixed name to whichever same-named type it
+    // creates first, so take the alias name from the reference that must use
+    // it instead of assuming which one keeps `Node`.
+    let alias = field["subtype"]["name"].as_str().expect("alias name");
+    let node = &document["typedefs"][alias];
+    assert_eq!(node["kind"], "struct", "typedef must target the struct");
+    let target = node["name"].as_str().expect("target name");
+    assert_ne!(target, alias, "typedef must not target itself");
+    let user = &document["user_types"][target];
+    assert_eq!(
+        user["incomplete"], true,
+        "forward declaration stays incomplete"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn compilation_unit_is_the_name_domain() {
