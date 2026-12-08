@@ -1874,6 +1874,115 @@ fn forward_declaration_does_not_resolve_to_a_same_named_typedef() {
     );
 }
 
+/// True when the object carries the abstract instance plus a nameless
+/// concrete out-of-line instance this regression needs.
+#[cfg(target_os = "linux")]
+fn has_abstract_out_of_line_pair(path: &Path) -> bool {
+    use gimli::{Dwarf, EndianSlice, RunTimeEndian, SectionId};
+
+    let data = std::fs::read(path).expect("read object");
+    let file = object::File::parse(&data[..]).expect("parse object");
+    let endian = if file.is_little_endian() {
+        RunTimeEndian::Little
+    } else {
+        RunTimeEndian::Big
+    };
+    let load = |id: SectionId| -> Result<EndianSlice<'_, RunTimeEndian>, gimli::Error> {
+        let bytes = file
+            .section_by_name(id.name())
+            .and_then(|section| section.data().ok())
+            .unwrap_or(&[]);
+        Ok(EndianSlice::new(bytes, endian))
+    };
+    let dwarf = Dwarf::load(load).expect("load DWARF");
+    let mut units = dwarf.units();
+    while let Some(header) = units.next().expect("unit header") {
+        let unit = dwarf.unit(header).expect("unit");
+        let mut entries = unit.entries();
+        while let Some(entry) = entries.next_dfs().expect("entry") {
+            if entry.tag() != gimli::DW_TAG_subprogram {
+                continue;
+            }
+            let mut low_pc = false;
+            let mut abstract_origin = false;
+            let mut name = false;
+            for attribute in entry.attrs() {
+                match attribute.name() {
+                    gimli::DW_AT_low_pc => low_pc = true,
+                    gimli::DW_AT_abstract_origin => abstract_origin = true,
+                    gimli::DW_AT_name => name = true,
+                    _ => {}
+                }
+            }
+            if low_pc && abstract_origin && !name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn out_of_line_instance_inherits_name_address_and_signature() {
+    let Some(cc) = tool("cc") else { return };
+    let directory = tempdir("abstract-origin");
+    let source = directory.join("origin.c");
+    std::fs::write(
+        &source,
+        "int inlined_and_exported(int x) { return x * 3 + 1; }\n\
+         int caller(int x) { return inlined_and_exported(x); }\n\
+         int (*keep)(int) = inlined_and_exported;\n\
+         int main(void) { return caller(2) == 7 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    let object = directory.join("origin.o");
+    compile(
+        Command::new(&cc)
+            .args(["-O2", "-g", "-gdwarf-4", "-c"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&object),
+    );
+    assert!(
+        has_abstract_out_of_line_pair(&object),
+        "the compiler must emit an abstract instance and a nameless concrete instance"
+    );
+    let binary = directory.join("origin");
+    compile(
+        Command::new(&cc)
+            .arg(&object)
+            .arg("-no-pie")
+            .arg("-o")
+            .arg(&binary),
+    );
+    let output = directory.join("origin.json");
+    let result = convert_binary(&binary, &output);
+    assert_eq!(result.status, Some(0), "{}", result.describe());
+
+    // The compiler emits an abstract instance (name and signature, no address)
+    // plus a nameless concrete instance (`DW_AT_low_pc` and
+    // `DW_AT_abstract_origin`). Both the address and the inherited signature
+    // must reach the function table.
+    let document = load_document(&output);
+    let function = &document["functions"]["inlined_and_exported"];
+    let data = std::fs::read(&binary).expect("read binary");
+    let file = object::File::parse(&data[..]).expect("parse binary");
+    let symbol = file
+        .symbols()
+        .find(|symbol| symbol.name() == Ok("inlined_and_exported"))
+        .expect("symbol inlined_and_exported");
+    assert_eq!(
+        function["address"].as_u64(),
+        Some(symbol.address()),
+        "the concrete instance supplies the address"
+    );
+    assert_eq!(function["return_type"]["name"], "int");
+    let parameters = function["parameters"].as_array().expect("parameters");
+    assert_eq!(parameters.len(), 1);
+    assert_eq!(parameters[0]["type"]["name"], "int");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn compilation_unit_is_the_name_domain() {

@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -58,6 +58,9 @@ const MAX_DIE_DEPTH: usize = 512;
 
 type Slice<'a> = EndianSlice<'a, RunTimeEndian>;
 type SectionReader<'a> = RelocateReader<Slice<'a>, SectionRelocator>;
+
+/// Formal parameters and whether the function takes variadic arguments.
+type ParameterList = (Vec<(Option<String>, TypeId)>, bool);
 type DwarfReader<'a> = Dwarf<SectionReader<'a>>;
 
 /// Convert one ELF or Mach-O input.
@@ -1632,25 +1635,7 @@ impl<'a> Frontend<'a> {
             Some(return_type) => return_type,
             None => self.graph.void(),
         };
-        let mut parameters = Vec::new();
-        let mut variadic = false;
-        for child in &carrier.children {
-            let Some(record) = self.index.get(child).cloned() else {
-                continue;
-            };
-            match record.tag {
-                constants::DW_TAG_formal_parameter => {
-                    let name = self.raw_name(*child, &record).filter(|n| !n.is_empty());
-                    let ty = match self.type_reference(*child, &record)? {
-                        Some(ty) => ty,
-                        None => self.graph.void(),
-                    };
-                    parameters.push((name, ty));
-                }
-                constants::DW_TAG_unspecified_parameters => variadic = true,
-                _ => {}
-            }
-        }
+        let (parameters, variadic) = self.parameters(&carrier)?;
         let calling_convention = calling_convention(die).or_else(|| calling_convention(&carrier));
         Ok(FunctionRecord {
             return_type,
@@ -1658,6 +1643,54 @@ impl<'a> Frontend<'a> {
             variadic,
             calling_convention,
         })
+    }
+
+    /// Formal parameters and the variadic marker of one carrier.
+    fn parameters(&mut self, die: &DieData<'a>) -> Result<ParameterList> {
+        let mut parameters = Vec::new();
+        let mut variadic = false;
+        for child in &die.children {
+            let Some(record) = self.index.get(child).cloned() else {
+                continue;
+            };
+            match record.tag {
+                constants::DW_TAG_formal_parameter => {
+                    let (name, ty) = self.parameter(*child, &record)?;
+                    parameters.push((name, ty));
+                }
+                constants::DW_TAG_unspecified_parameters => variadic = true,
+                _ => {}
+            }
+        }
+        Ok((parameters, variadic))
+    }
+
+    /// Name and type of one formal parameter, following an inherited
+    /// declaration when the concrete instance repeats only its location.
+    fn parameter(&mut self, key: DieKey, die: &DieData<'a>) -> Result<(Option<String>, TypeId)> {
+        let mut key = key;
+        let mut die = die;
+        for _ in 0..MAX_DIE_DEPTH {
+            if die.attr(constants::DW_AT_type).is_some() {
+                break;
+            }
+            let Some(next) = self.inherited_link(die) else {
+                break;
+            };
+            let Some(record) = self.index.get(&next) else {
+                break;
+            };
+            key = next;
+            die = record;
+        }
+        // End the borrow of the index before resolving the type mutably.
+        let die = die.clone();
+        let name = self.raw_name(key, &die).filter(|name| !name.is_empty());
+        let ty = match self.type_reference(key, &die)? {
+            Some(ty) => ty,
+            None => self.graph.void(),
+        };
+        Ok((name, ty))
     }
 
     /// Resolve `DW_AT_type` of a record.
@@ -2096,19 +2129,194 @@ impl<'a> Frontend<'a> {
         if die.flag(constants::DW_AT_declaration) && address.is_none() {
             return Ok(());
         }
-        let Some(name) = self.qualified_name(key) else {
+        let Some(name) = self.subprogram_name(key, die) else {
             return Ok(());
         };
-        let signature = self.signature(key, die)?;
+        // A concrete out-of-line instance inherits its return type and
+        // parameters from the abstract instance it names.
+        let has_link = die.attr(constants::DW_AT_abstract_origin).is_some()
+            || die.attr(constants::DW_AT_specification).is_some();
+        let signature = if has_link {
+            let chain = self.subprogram_chain(key, die);
+            if chain.len() > 1 {
+                self.signature_from_chain(&chain)?
+            } else {
+                self.signature(key, die)?
+            }
+        } else {
+            self.signature(key, die)?
+        };
         let entry = GlobalFunction { address, signature };
         match self.functions.get(&name) {
             Some(existing) if existing.address.is_some() && address.is_none() => {}
+            Some(existing) if existing.address.is_none() && address.is_some() => {
+                self.functions.insert(name, entry);
+            }
             Some(_) => {}
             None => {
                 self.functions.insert(name, entry);
             }
         }
         Ok(())
+    }
+
+    /// All indexed inheritance links of a DIE, abstract origin first.
+    fn inherited_links(&self, die: &DieData<'a>) -> Vec<DieKey> {
+        let mut links = Vec::new();
+        for name in [
+            constants::DW_AT_abstract_origin,
+            constants::DW_AT_specification,
+        ] {
+            let Some(value) = die.attr(name) else {
+                continue;
+            };
+            let Ok(target) = self.reference_target(die, value) else {
+                continue;
+            };
+            if self.index.contains_key(&target) {
+                links.push(target);
+            }
+        }
+        links
+    }
+
+    /// The inheritance link a signature follows: abstract origin first.
+    fn inherited_link(&self, die: &DieData<'a>) -> Option<DieKey> {
+        for name in [
+            constants::DW_AT_abstract_origin,
+            constants::DW_AT_specification,
+        ] {
+            let Some(value) = die.attr(name) else {
+                continue;
+            };
+            let Ok(target) = self.reference_target(die, value) else {
+                continue;
+            };
+            if self.index.contains_key(&target) {
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    /// The name a subprogram is known by.
+    ///
+    /// GCC emits an out-of-line copy of an inlined function as a concrete
+    /// `DW_TAG_subprogram` with `DW_AT_low_pc` and `DW_AT_abstract_origin`, but
+    /// no `DW_AT_name`; the name lives on the abstract instance. The same holds
+    /// for a definition that names its declaration through `DW_AT_specification`.
+    fn subprogram_name(&self, key: DieKey, die: &DieData<'a>) -> Option<String> {
+        if let Some(name) = self.qualified_name(key) {
+            return Some(name);
+        }
+        let mut stack = vec![(key, die)];
+        let mut visited = BTreeSet::new();
+        while let Some((key, die)) = stack.pop() {
+            if !visited.insert(key) {
+                continue;
+            }
+            if let Some(name) = self.qualified_name(key) {
+                return Some(name);
+            }
+            if visited.len() >= MAX_DIE_DEPTH {
+                break;
+            }
+            // Abstract origin is tried first: it is pushed last.
+            for link in self.inherited_links(die).into_iter().rev() {
+                if let Some(record) = self.index.get(&link) {
+                    stack.push((link, record));
+                }
+            }
+        }
+        None
+    }
+
+    /// The inheritance chain of a subprogram, starting at the DIE itself.
+    fn subprogram_chain(&self, key: DieKey, die: &DieData<'a>) -> Vec<(DieKey, DieData<'a>)> {
+        let mut chain = vec![(key, die.clone())];
+        let mut link = self.inherited_link(die);
+        for _ in 0..MAX_DIE_DEPTH {
+            let Some(next) = link else { break };
+            let Some(record) = self.index.get(&next) else {
+                break;
+            };
+            chain.push((next, record.clone()));
+            link = self.inherited_link(record);
+        }
+        chain
+    }
+
+    /// A subprogram's signature, merging fields the concrete instance inherits
+    /// instead of taking one DIE wholesale.
+    fn signature_from_chain(&mut self, chain: &[(DieKey, DieData<'a>)]) -> Result<FunctionRecord> {
+        // GCC records the whole signature in a `DW_TAG_subroutine_type`
+        // referenced by `DW_AT_type`; keep using that as one carrier.
+        for (key, die) in chain {
+            if let Some(type_key) = self.type_key(*key, die)? {
+                if let Some(record) = self.index.get(&type_key) {
+                    if record.tag == constants::DW_TAG_subroutine_type {
+                        return self.signature(*key, die);
+                    }
+                }
+            }
+        }
+
+        // The return type may live on a different DIE than the parameters.
+        let return_type = match chain
+            .iter()
+            .find(|(_, die)| die.attr(constants::DW_AT_type).is_some())
+        {
+            Some((key, die)) => match self.type_reference(*key, die)? {
+                Some(ty) => ty,
+                None => self.graph.void(),
+            },
+            None => self.graph.void(),
+        };
+
+        // A concrete instance may repeat parameters only for their locations,
+        // so prefer a DIE whose parameters state a type.
+        let parameter_carrier = chain
+            .iter()
+            .find(|(_, die)| self.has_typed_parameter(die))
+            .or_else(|| chain.iter().find(|(_, die)| self.has_parameter(die)));
+        let (parameters, mut variadic) = match parameter_carrier {
+            Some((_, die)) => self.parameters(die)?,
+            None => (Vec::new(), false),
+        };
+        if !variadic {
+            variadic = chain.iter().any(|(_, die)| {
+                die.children.iter().any(|child| {
+                    self.index.get(child).is_some_and(|record| {
+                        record.tag == constants::DW_TAG_unspecified_parameters
+                    })
+                })
+            });
+        }
+
+        let calling_convention = chain.iter().find_map(|(_, die)| calling_convention(die));
+        Ok(FunctionRecord {
+            return_type,
+            parameters,
+            variadic,
+            calling_convention,
+        })
+    }
+
+    fn has_parameter(&self, die: &DieData<'a>) -> bool {
+        die.children.iter().any(|child| {
+            self.index
+                .get(child)
+                .is_some_and(|record| record.tag == constants::DW_TAG_formal_parameter)
+        })
+    }
+
+    fn has_typed_parameter(&self, die: &DieData<'a>) -> bool {
+        die.children.iter().any(|child| {
+            self.index.get(child).is_some_and(|record| {
+                record.tag == constants::DW_TAG_formal_parameter
+                    && record.attr(constants::DW_AT_type).is_some()
+            })
+        })
     }
 
     fn function_address(&self, die: &DieData<'a>) -> Option<u64> {
